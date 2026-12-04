@@ -7570,37 +7570,24 @@ body:has(.site-footer--merged-top) .quartiers-hub__cta.section--navy::after {
   background: transparent;
   /* Fond papier du dessin → se fond dans le cream */
   mix-blend-mode: multiply;
-  /* Masque ellipse plus large : moins de « fumée », angles juste adoucis */
-  -webkit-mask-image: radial-gradient(
-    ellipse 88% 84% at 50% 48%,
-    #000 58%,
-    rgba(0, 0, 0, 0.7) 82%,
-    transparent 100%
-  );
-  mask-image: radial-gradient(
-    ellipse 88% 84% at 50% 48%,
-    #000 58%,
-    rgba(0, 0, 0, 0.7) 82%,
-    transparent 100%
-  );
+  /* Fondu sur les 4 bords : plus de limite nette entre le dessin et le fond cream */
+  -webkit-mask-image:
+    linear-gradient(to right, transparent 0%, #000 3.5%, #000 96.5%, transparent 100%),
+    linear-gradient(to bottom, transparent 0%, #000 4%, #000 96%, transparent 100%);
+  mask-image:
+    linear-gradient(to right, transparent 0%, #000 3.5%, #000 96.5%, transparent 100%),
+    linear-gradient(to bottom, transparent 0%, #000 4%, #000 96%, transparent 100%);
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
   -webkit-mask-size: 100% 100%;
   mask-size: 100% 100%;
   -webkit-mask-repeat: no-repeat;
   mask-repeat: no-repeat;
 }
 
-/* Voile cream léger — uniquement le pourtour */
+/* Voile cream retiré : le fondu discret du masque suffit */
 .notre-maison__visual::after {
-  content: '';
-  position: absolute;
-  inset: -1%;
-  pointer-events: none;
-  background: radial-gradient(
-    ellipse 82% 78% at 50% 48%,
-    transparent 72%,
-    rgba(247, 244, 239, 0.28) 90%,
-    var(--cream) 100%
-  );
+  content: none;
 }
 
 .notre-maison__curve {
