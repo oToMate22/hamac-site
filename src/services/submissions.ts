@@ -5,13 +5,14 @@
 // écrire dans les tables depuis le navigateur.
 // ─────────────────────────────────────────────
 
+import { FunctionsFetchError, FunctionsRelayError } from '@supabase/supabase-js'
 import { supabase } from '../lib/supabase'
 
 export type FormKind = 'contact' | 'bien' | 'estimation' | 'offmarket'
 
 export type FieldError = { field: string; message: string }
 
-export type SubmissionErrorCode = 'turnstile' | 'rate_limited' | 'invalid' | 'network' | 'server'
+export type SubmissionErrorCode = 'turnstile' | 'rate_limited' | 'invalid' | 'network' | 'unavailable' | 'server'
 
 export class SubmissionError extends Error {
   code: SubmissionErrorCode
@@ -29,7 +30,10 @@ const MESSAGES = {
   turnstile: 'La vérification anti-robot n’a pas abouti. Rechargez la page et réessayez.',
   rate_limited: 'Trop de demandes envoyées depuis votre connexion. Merci de réessayer dans quelques minutes ou de nous appeler.',
   invalid: 'Certaines informations sont invalides. Vérifiez vos coordonnées.',
-  network: 'Connexion impossible. Vérifiez votre réseau et réessayez.',
+  network:
+    'Votre demande n’a pas pu être envoyée : la connexion semble interrompue. Vérifiez votre réseau puis réessayez, ou appelez-nous au 04 78 85 08 27.',
+  unavailable:
+    'Notre service est momentanément indisponible. Merci de réessayer dans quelques minutes ou de nous appeler au 04 78 85 08 27.',
   server: 'Une erreur est survenue. Merci de réessayer ou de nous contacter par téléphone.',
 } as const
 
@@ -65,12 +69,17 @@ export async function submitForm(
     })
 
     if (error) {
+      // Requête jamais arrivée (réseau coupé, DNS, bloqueur) : ce n'est pas une erreur serveur.
+      if (error instanceof FunctionsFetchError) throw new SubmissionError('network', MESSAGES.network)
+      if (error instanceof FunctionsRelayError) throw new SubmissionError('unavailable', MESSAGES.unavailable)
       const body = await readErrorBody(error)
       switch (body?.error) {
         case 'turnstile_failed':
           throw new SubmissionError('turnstile', MESSAGES.turnstile)
         case 'rate_limited':
           throw new SubmissionError('rate_limited', MESSAGES.rate_limited)
+        case 'unavailable':
+          throw new SubmissionError('unavailable', MESSAGES.unavailable)
         case 'invalid_payload':
           throw new SubmissionError(
             'invalid',

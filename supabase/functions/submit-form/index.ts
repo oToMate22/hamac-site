@@ -21,6 +21,7 @@ import { postDeliveryFailure, recordJournal } from "../_shared/delivery-journal.
 import { FORM_KINDS, validateSubmission, type FormKind } from "./validate.ts"
 import { verifyTurnstile } from "./turnstile.ts"
 import { claimSlot, clientIp, hashIp } from "./throttle.ts"
+import { keyHeaders, serviceKey as resolveServiceKey } from "../_shared/supabase-keys.ts"
 
 const DEFAULT_ORIGINS = "https://hamacpatrimoine.com,https://www.hamacpatrimoine.com"
 const DEFAULT_HOSTNAMES = "hamacpatrimoine.com,www.hamacpatrimoine.com,localhost"
@@ -65,9 +66,7 @@ Deno.serve(async (req) => {
   if (req.method !== "POST") return json({ error: "method_not_allowed" }, 405, cors)
 
   const supabaseUrl = Deno.env.get("SUPABASE_URL")?.trim()
-  const serviceKey = (
-    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? Deno.env.get("SUPABASE_SECRET_KEY")
-  )?.trim()
+  const serviceKey = resolveServiceKey()
   const turnstileSecret = Deno.env.get("TURNSTILE_SECRET_KEY")?.trim()
   const ipSalt = Deno.env.get("FORM_IP_SALT")?.trim()
 
@@ -111,9 +110,14 @@ Deno.serve(async (req) => {
   if (ip) {
     const ipHash = await hashIp(ip, ipSalt)
     const slot = await claimSlot({ supabaseUrl, serviceKey, form, ipHash })
-    if (!slot) {
+    if (slot === "limited") {
       console.warn(`[submit-form] quota atteint form=${form}`)
       return json({ error: "rate_limited", retry_after: 600 }, 429, cors)
+    }
+    if (slot === "error") {
+      // Panne technique (base injoignable) : ne pas faire croire au visiteur qu'il a trop envoyé.
+      console.error(`[submit-form] quota invérifiable, service indisponible form=${form}`)
+      return json({ error: "unavailable" }, 503, cors)
     }
   } else {
     // Pas d'IP fiable : on n'applique AUCUN quota plutôt que de faire
@@ -130,8 +134,7 @@ Deno.serve(async (req) => {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        apikey: serviceKey,
-        Authorization: `Bearer ${serviceKey}`,
+        ...keyHeaders(serviceKey),
         Prefer: "return=representation",
       },
       body: JSON.stringify(validated.row),

@@ -4,6 +4,8 @@
  * Les refus de validation, Turnstile et quota ne produisent aucune entrée.
  */
 
+import { keyHeaders } from "./supabase-keys.ts"
+
 export type DeliveryForm = "contact" | "bien" | "estimation" | "offmarket"
 
 export type JournalStage = "record" | "agency_notify" | "prospect_confirm"
@@ -98,8 +100,7 @@ export async function postDeliveryFailure(input: {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          apikey: key,
-          authorization: `Bearer ${key}`,
+          ...keyHeaders(key),
         },
         body: JSON.stringify({
           p_form: input.form,

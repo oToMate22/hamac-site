@@ -6,6 +6,8 @@
 // (atomique, service_role uniquement).
 // ─────────────────────────────────────────────
 
+import { keyHeaders } from "../_shared/supabase-keys.ts"
+
 const IP_HEADERS = ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"]
 
 /** IP cliente vue par Supabase (Cloud Run) : renseignée par la plateforme, non falsifiable par le client. */
@@ -27,35 +29,43 @@ export async function hashIp(ip: string, salt: string): Promise<string> {
     .join("")
 }
 
+export type SlotResult = "ok" | "limited" | "error"
+
 /**
- * Réserve un créneau de soumission. `false` = quota atteint.
- * Échoue en fermé : si la vérification est indisponible, la soumission est refusée.
+ * Réserve un créneau de soumission.
+ *   "ok"      créneau accordé
+ *   "limited" quota réellement atteint (claim_form_slot a répondu false)
+ *   "error"   vérification impossible (base injoignable, réponse invalide)
+ * Échoue en fermé : en cas d'erreur, la soumission est refusée, mais avec un code distinct.
  */
 export async function claimSlot(opts: {
   supabaseUrl: string
   serviceKey: string
   form: string
   ipHash: string
-}): Promise<boolean> {
+}): Promise<SlotResult> {
   const { supabaseUrl, serviceKey, form, ipHash } = opts
   try {
     const res = await fetch(`${supabaseUrl}/rest/v1/rpc/claim_form_slot`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        apikey: serviceKey,
-        Authorization: `Bearer ${serviceKey}`,
+        ...keyHeaders(serviceKey),
       },
       body: JSON.stringify({ p_form: form, p_ip_hash: ipHash }),
       signal: AbortSignal.timeout(5_000),
     })
     if (!res.ok) {
       console.error("[submit-form] claim_form_slot http", res.status)
-      return false
+      return "error"
     }
-    return (await res.json()) === true
+    const granted = (await res.json()) as unknown
+    if (granted === true) return "ok"
+    if (granted === false) return "limited"
+    console.error("[submit-form] claim_form_slot réponse inattendue")
+    return "error"
   } catch (err) {
     console.error("[submit-form] claim_form_slot failed", err instanceof Error ? err.name : "unknown")
-    return false
+    return "error"
   }
 }

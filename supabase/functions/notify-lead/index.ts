@@ -1,5 +1,5 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
-import { formOf, notifyJournals, postDeliveryFailure, type JournalEvent } from "../_shared/delivery-journal.ts"
+import { isServiceCaller, keyHeaders, serviceKey } from "../_shared/supabase-keys.ts"
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const TEXT_MAX = 4000
@@ -10,28 +10,13 @@ const DEFAULT_PROSPECT_FROM =
 const AGENCE_REPLY_TO = "agence@hamacpatrimoine.com"
 
 type FormTable = "leads" | "estimation_submissions" | "offmarket_submissions"
-type SendResult = { ok: boolean; status: number }
+type SendResult = { ok: boolean; status: number; providerId?: string }
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
     status,
     headers: { "Content-Type": "application/json" },
   })
-
-function jwtRole(req: Request): string | null {
-  const header = req.headers.get("authorization")
-  if (!header?.toLowerCase().startsWith("bearer ")) return null
-  const token = header.slice(7).trim()
-  const payloadPart = token.split(".")[1]
-  if (!payloadPart) return null
-  try {
-    const padded = payloadPart.replace(/-/g, "+").replace(/_/g, "/")
-    const payload = JSON.parse(atob(padded)) as { role?: string }
-    return payload.role ?? null
-  } catch {
-    return null
-  }
-}
 
 function truncate(value: string): string {
   return value.length > TEXT_MAX ? value.slice(0, TEXT_MAX) : value
@@ -87,6 +72,7 @@ function formatParisDate(value: unknown): string {
 async function sendResend(
   apiKey: string,
   body: Record<string, unknown>,
+  idempotencyKey: string,
 ): Promise<SendResult> {
   try {
     const res = await fetch("https://api.resend.com/emails", {
@@ -94,11 +80,21 @@ async function sendResend(
       headers: {
         Authorization: `Bearer ${apiKey}`,
         "Content-Type": "application/json",
+        // Même clé à chaque tentative : Resend n'envoie pas deux fois le même e-mail (24 h).
+        "Idempotency-Key": idempotencyKey,
       },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(8_000),
     })
-    return { ok: res.ok, status: res.status }
+    let providerId: string | undefined
+    if (res.ok) {
+      try {
+        providerId = ((await res.json()) as { id?: string }).id
+      } catch {
+        /* corps illisible : l'envoi reste accepté */
+      }
+    }
+    return { ok: res.ok, status: res.status, providerId }
   } catch (err) {
     console.error(
       "[notify-lead] send error",
@@ -378,127 +374,277 @@ function buildConfirmation(
   }
 }
 
-Deno.serve(async (req) => {
-  if (req.method !== "POST") return json({ error: "method_not_allowed" }, 405)
-  if (jwtRole(req) !== "service_role") return json({ error: "forbidden" }, 403)
+// ─────────────────────────────────────────────────────────────────────────────
+// Traitement fiabilisé (migration 20261209090000_lead_notifications.sql)
+//
+//   trigger / pg_cron ──► notify-lead { table, id } ou { mode: "sweep" }
+//     1. notification_claim   réserve les envois dus (exclusif, SKIP LOCKED)
+//     2. lecture de la demande en base (jamais confiance dans le corps reçu)
+//     3. envoi Resend avec une clé d'idempotence stable par ligne de suivi
+//     4. notification_complete : sent | retry (délai croissant) | dead | skipped
+//     5. agence en échec définitif : alerte unique à ALERT_EMAIL_TO, sans donnée personnelle
+// ─────────────────────────────────────────────────────────────────────────────
 
-  const apiKey = Deno.env.get("RESEND_API_KEY")?.trim()
-  const recipients = parseRecipients(Deno.env.get("LEAD_NOTIFY_TO"))
-  // Resend refuse tout caractère non-ASCII dans `from` (422).
-  // LEAD_NOTIFY_FROM peut encore contenir l'ancien tiret cadratin — on retombe alors sur DEFAULT_FROM.
-  const fromEnv = Deno.env.get("LEAD_NOTIFY_FROM")?.trim()
-  const from =
-    fromEnv && /^[\x00-\x7F]+$/.test(fromEnv) ? fromEnv : DEFAULT_FROM
+type DeliveryKind = "agency" | "prospect"
+type Delivery = {
+  id: string
+  source_table: FormTable
+  row_id: string
+  form: string
+  kind: DeliveryKind
+  attempts: number
+  max_attempts: number
+  created_at: string
+}
+type Outcome = { outcome: "sent" | "retry" | "dead" | "skipped"; http?: number; error?: string; providerId?: string }
 
-  let table: FormTable = "leads"
-  let record: Record<string, unknown> = {}
-  try {
-    const payload = (await req.json()) as {
-      table?: unknown
-      record?: Record<string, unknown>
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const TABLES: FormTable[] = ["leads", "estimation_submissions", "offmarket_submissions"]
+
+/** 4xx hors 408/409/429 : inutile de réessayer (adresse refusée, requête invalide). */
+const isPermanent = (status: number) => status >= 400 && status < 500 && ![408, 409, 429].includes(status)
+
+function classify(result: SendResult): Outcome {
+  if (result.ok) return { outcome: "sent", http: result.status, providerId: result.providerId }
+  if (result.status === 0) return { outcome: "retry", error: "unreachable" }
+  if (isPermanent(result.status)) return { outcome: "dead", http: result.status, error: `http_${result.status}` }
+  return { outcome: "retry", http: result.status, error: `http_${result.status}` }
+}
+
+type Ctx = {
+  supabaseUrl: string
+  key: string
+  apiKey: string | undefined
+  recipients: string[]
+  from: string
+  prospectFrom: string
+  prospectReplyTo: string
+}
+
+class RpcError extends Error {
+  constructor(fn: string, readonly status: number) {
+    super(`rpc ${fn} ${status}`)
+  }
+}
+
+async function rpc<T>(ctx: Ctx, fn: string, args: Record<string, unknown>): Promise<T> {
+  const res = await fetch(`${ctx.supabaseUrl}/rest/v1/rpc/${fn}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...keyHeaders(ctx.key) },
+    body: JSON.stringify(args),
+    signal: AbortSignal.timeout(8_000),
+  })
+  if (!res.ok) throw new RpcError(fn, res.status)
+  return (await res.json()) as T
+}
+
+async function loadRecord(ctx: Ctx, table: FormTable, id: string): Promise<Record<string, unknown> | null> {
+  const res = await fetch(`${ctx.supabaseUrl}/rest/v1/${table}?id=eq.${id}&select=*`, {
+    headers: keyHeaders(ctx.key),
+    signal: AbortSignal.timeout(8_000),
+  })
+  if (!res.ok) throw new Error(`load ${table} ${res.status}`)
+  const rows = (await res.json()) as Record<string, unknown>[]
+  return rows[0] ?? null
+}
+
+async function deliver(ctx: Ctx, d: Delivery, record: Record<string, unknown>): Promise<Outcome> {
+  if (d.kind === "agency") {
+    if (!ctx.apiKey || ctx.recipients.length === 0) return { outcome: "retry", error: "unconfigured" }
+    const { subject, text, replyTo } = buildEmail(d.source_table, record)
+    const body: Record<string, unknown> = {
+      from: ctx.from,
+      to: ctx.recipients,
+      subject,
+      text,
+      headers: { "X-Entity-Ref-ID": d.row_id },
     }
-    if (payload.table === "estimation_submissions" || payload.table === "offmarket_submissions" || payload.table === "leads") {
-      table = payload.table
-    } else if (payload.table === undefined || payload.table === null || payload.table === "") {
-      table = "leads"
-    } else {
-      return json({ error: "invalid_table" }, 400)
-    }
-    record = payload.record && typeof payload.record === "object" ? payload.record : {}
-  } catch {
-    console.error("[notify-lead] invalid json")
-    return json({ error: "invalid_body" }, 400)
+    if (replyTo) body.reply_to = replyTo
+    return classify(await sendResend(ctx.apiKey, body, `hamac-notif-${d.id}`))
   }
 
-  const deliveryForm = formOf(table, record.type_contact)
-  const journal = async (events: JournalEvent[]) => {
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")
-    const serviceKey =
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? Deno.env.get("SUPABASE_SECRET_KEY")
-    for (const event of events) {
-      await postDeliveryFailure({
-        supabaseUrl,
-        serviceKey,
-        form: deliveryForm,
-        stage: event.stage,
-        reason: event.reason,
-        source: "notify-lead",
-        log: (line) => console.error(line),
-      })
-    }
-  }
-
-  const wouldConfirm = buildConfirmation(table, record) ? "http" : "skipped"
-  if (!apiKey) {
-    console.error("[notify-lead] missing RESEND_API_KEY")
-    await journal(notifyJournals({ configured: false, agency: "http", prospect: wouldConfirm }))
-    return json({ error: "unavailable" }, 500)
-  }
-  if (recipients.length === 0) {
-    console.error("[notify-lead] LEAD_NOTIFY_TO misconfigured")
-    await journal(notifyJournals({ configured: false, agency: "http", prospect: wouldConfirm }))
-    return json({ error: "misconfigured" }, 500)
-  }
-
-  const recordId = field(record.id)
-  const refId = recordId === "—" ? crypto.randomUUID() : recordId
-  const { subject, text, replyTo } = buildEmail(table, record)
-
-  const internalBody: Record<string, unknown> = {
-    from,
-    to: recipients,
-    subject,
-    text,
-    headers: { "X-Entity-Ref-ID": refId },
-  }
-  if (replyTo) internalBody.reply_to = replyTo
-
-  const confirmation = buildConfirmation(table, record)
-  const prospectFrom =
-    Deno.env.get("PROSPECT_FROM")?.trim() || DEFAULT_PROSPECT_FROM
-  const prospectReplyTo =
-    Deno.env.get("PROSPECT_REPLY_TO")?.trim() || AGENCE_REPLY_TO
-
-  const prospectBody: Record<string, unknown> | null = confirmation
-    ? {
-        from: prospectFrom,
+  const confirmation = buildConfirmation(d.source_table, record)
+  if (!confirmation) return { outcome: "skipped", error: "no_valid_email" }
+  if (!ctx.apiKey) return { outcome: "retry", error: "unconfigured" }
+  return classify(
+    await sendResend(
+      ctx.apiKey,
+      {
+        from: ctx.prospectFrom,
         to: [confirmation.to],
         subject: confirmation.subject,
         text: confirmation.text,
         html: confirmation.html,
-        reply_to: prospectReplyTo,
-        headers: { "X-Entity-Ref-ID": `${refId}-accuse` },
-      }
-    : null
-
-  const [internal, prospect] = await Promise.all([
-    sendResend(apiKey, internalBody),
-    prospectBody
-      ? sendResend(apiKey, prospectBody)
-      : Promise.resolve<SendResult>({ ok: false, status: 0 }),
-  ])
-
-  console.log(
-    `[notify-lead] table=${table} id=${refId} to=${recipients.length} resend=${internal.status} prospect=${prospectBody ? prospect.status : "skipped"}`,
+        reply_to: ctx.prospectReplyTo,
+        headers: { "X-Entity-Ref-ID": `${d.row_id}-accuse` },
+      },
+      `hamac-notif-${d.id}`,
+    ),
   )
+}
 
-  await journal(notifyJournals({
-    configured: true,
-    agency: internal.ok ? "ok" : internal.status === 0 ? "unreachable" : "http",
-    prospect: !prospectBody
-      ? "skipped"
-      : prospect.ok
-        ? "ok"
-        : prospect.status === 0
-          ? "unreachable"
-          : "http",
-  }))
+/** Alerte unique quand la notification AGENCE est définitivement perdue. Aucune donnée du prospect. */
+async function alertDead(ctx: Ctx, d: Delivery, outcome: Outcome): Promise<void> {
+  const to = parseRecipients(Deno.env.get("ALERT_EMAIL_TO"))
+  if (!ctx.apiKey || to.length === 0) {
+    console.error(`[notify-lead] ALERTE non envoyée (ALERT_EMAIL_TO ou clé absente) notif=${d.id}`)
+    return
+  }
+  const alertFrom = Deno.env.get("ALERT_EMAIL_FROM")?.trim() || ctx.from
+  const text = [
+    "Une demande reçue sur le site n'a pas pu être transmise à l'agence par e-mail.",
+    "",
+    `Formulaire : ${d.form}`,
+    `Table : ${d.source_table}`,
+    `Identifiant de la demande : ${d.row_id}`,
+    `Reçue le : ${formatParisDate(d.created_at)}`,
+    `Tentatives : ${d.attempts}`,
+    `Dernière erreur : ${outcome.error ?? "—"}`,
+    "",
+    "La demande est bien enregistrée : la consulter dans Supabase (table ci-dessus) et la transmettre à l'agence.",
+    "Suivi : table public.lead_notifications.",
+  ].join("\n")
+  const result = await sendResend(
+    ctx.apiKey,
+    { from: alertFrom, to, subject: `[Hamac] Demande ${d.form} non transmise à l'agence`, text },
+    `hamac-alert-${d.id}`,
+  )
+  if (result.ok) {
+    await rpc(ctx, "notification_mark_alerted", { p_id: d.id }).catch(() => null)
+  } else {
+    console.error(`[notify-lead] ALERTE en échec status=${result.status} notif=${d.id}`)
+  }
+}
 
-  if (!internal.ok) return json({ error: "send_failed" }, 502)
+async function processDelivery(
+  ctx: Ctx,
+  d: Delivery,
+  records: Map<string, Promise<Record<string, unknown> | null>>,
+): Promise<{ id: string; kind: DeliveryKind; status: string }> {
+  let outcome: Outcome
+  try {
+    const cacheKey = `${d.source_table}:${d.row_id}`
+    if (!records.has(cacheKey)) records.set(cacheKey, loadRecord(ctx, d.source_table, d.row_id))
+    const record = await records.get(cacheKey)!
+    outcome = record ? await deliver(ctx, d, record) : { outcome: "skipped", error: "record_missing" }
+  } catch (err) {
+    console.error("[notify-lead] lecture de la demande impossible", err instanceof Error ? err.message : "unknown")
+    outcome = { outcome: "retry", error: "db_unreachable" }
+  }
 
-  return json({
-    ok: true,
-    sent_to: recipients.length,
-    prospect: prospectBody ? (prospect.ok ? "sent" : "failed") : "skipped",
-  })
+  let status = "unknown"
+  try {
+    status =
+      (await rpc<string | null>(ctx, "notification_complete", {
+        p_id: d.id,
+        p_outcome: outcome.outcome,
+        p_http: outcome.http ?? null,
+        p_error: outcome.error ?? null,
+        p_provider_id: outcome.providerId ?? null,
+      })) ?? "unknown"
+  } catch (err) {
+    // La ligne reste « sending » : le filet de sécurité la libère après stale_after.
+    // L'idempotence Resend évite un second e-mail si celui-ci était parti.
+    console.error("[notify-lead] résultat non enregistré", err instanceof Error ? err.message : "unknown")
+  }
+
+  console.log(`[notify-lead] notif=${d.id} table=${d.source_table} kind=${d.kind} attempt=${d.attempts} -> ${status}${outcome.error ? ` (${outcome.error})` : ""}`)
+  if (status === "dead" && d.kind === "agency") await alertDead(ctx, d, outcome)
+  return { id: d.id, kind: d.kind, status }
+}
+
+/**
+ * Mode de compatibilité : la migration `lead_notifications` n'est pas (ou plus) appliquée,
+ * l'ancien trigger appelle avec { table, record }. On envoie directement, comme l'ancienne
+ * fonction, en relisant la demande en base. Sert pendant le déploiement et après un retour
+ * arrière SQL : aucun ordre de déploiement ne peut alors perdre ni fabriquer un e-mail.
+ */
+async function legacyDeliver(ctx: Ctx, table: FormTable, id: string): Promise<Response> {
+  const record = await loadRecord(ctx, table, id).catch(() => null)
+  if (!record) {
+    console.error(`[notify-lead] compat : demande introuvable table=${table} id=${id}`)
+    return json({ error: "record_missing" }, 404)
+  }
+  const results: Array<{ kind: DeliveryKind; status: string }> = []
+  for (const kind of ["agency", "prospect"] as DeliveryKind[]) {
+    const d: Delivery = {
+      id: `legacy-${table}-${id}-${kind}`,
+      source_table: table,
+      row_id: id,
+      form: table,
+      kind,
+      attempts: 1,
+      max_attempts: 1,
+      created_at: String(record.created_at ?? ""),
+    }
+    const outcome = await deliver(ctx, d, record)
+    console.log(`[notify-lead] compat table=${table} kind=${kind} -> ${outcome.outcome}${outcome.error ? ` (${outcome.error})` : ""}`)
+    results.push({ kind, status: outcome.outcome })
+  }
+  return json({ ok: true, mode: "legacy", processed: results })
+}
+
+Deno.serve(async (req) => {
+  if (req.method !== "POST") return json({ error: "method_not_allowed" }, 405)
+  if (!isServiceCaller(req)) return json({ error: "forbidden" }, 403)
+
+  const supabaseUrl = Deno.env.get("SUPABASE_URL")?.trim()
+  const key = serviceKey()
+  if (!supabaseUrl || !key) {
+    console.error("[notify-lead] SUPABASE_URL ou clé de service absente")
+    return json({ error: "unavailable" }, 500)
+  }
+
+  let payload: { table?: unknown; id?: unknown; record?: { id?: unknown } | null; mode?: unknown }
+  try {
+    payload = (await req.json()) as typeof payload
+  } catch {
+    return json({ error: "invalid_body" }, 400)
+  }
+
+  // Resend refuse tout caractère non-ASCII dans `from` (422).
+  const fromEnv = Deno.env.get("LEAD_NOTIFY_FROM")?.trim()
+  const ctx: Ctx = {
+    supabaseUrl,
+    key,
+    apiKey: Deno.env.get("RESEND_API_KEY")?.trim() || undefined,
+    recipients: parseRecipients(Deno.env.get("LEAD_NOTIFY_TO")),
+    from: fromEnv && /^[\x00-\x7F]+$/.test(fromEnv) ? fromEnv : DEFAULT_FROM,
+    prospectFrom: Deno.env.get("PROSPECT_FROM")?.trim() || DEFAULT_PROSPECT_FROM,
+    prospectReplyTo: Deno.env.get("PROSPECT_REPLY_TO")?.trim() || AGENCE_REPLY_TO,
+  }
+
+  let claimed: Delivery[]
+  const sweep = payload.mode === "sweep"
+  const table = (payload.table ?? "leads") as FormTable
+  const id = typeof payload.id === "string" ? payload.id : payload.record?.id
+  if (!sweep) {
+    if (!TABLES.includes(table)) return json({ error: "invalid_table" }, 400)
+    if (typeof id !== "string" || !UUID_RE.test(id)) return json({ error: "invalid_id" }, 400)
+  }
+  try {
+    claimed = sweep
+      ? await rpc<Delivery[]>(ctx, "notification_claim", { p_limit: 20 })
+      : await rpc<Delivery[]>(ctx, "notification_claim", { p_table: table, p_row_id: id })
+  } catch (err) {
+    if (err instanceof RpcError && err.status === 404) {
+      // Fonctions de suivi absentes : migration pas encore appliquée ou retirée.
+      if (sweep) return json({ ok: true, mode: "sweep", legacy: true, processed: [] })
+      return legacyDeliver(ctx, table, id as string)
+    }
+    // Rien n'a été réservé : les lignes restent en file, le balayage reprendra.
+    console.error("[notify-lead] réservation impossible", err instanceof Error ? err.message : "unknown")
+    return json({ error: "unavailable" }, 503)
+  }
+
+  const records = new Map<string, Promise<Record<string, unknown> | null>>()
+  const results: Array<{ id: string; kind: DeliveryKind; status: string }> = []
+  if (sweep) {
+    // En série : respecte la limite de débit de Resend (quelques requêtes par seconde).
+    for (const d of claimed) results.push(await processDelivery(ctx, d, records))
+  } else {
+    results.push(...(await Promise.all(claimed.map((d) => processDelivery(ctx, d, records)))))
+  }
+
+  return json({ ok: true, mode: sweep ? "sweep" : "record", processed: results })
 })

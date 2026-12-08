@@ -81,7 +81,7 @@ Valeurs fermées :
 - Off-market : `property_type` vaut `Maison`, `Appartement` ou `Les deux`. `sector` vaut l'une des six communes ou `Tout l'Ouest Lyonnais`. Ce n'est pas le paramètre `city`. Le budget off-market n'est pas dans le schéma.
 - `listing_kind` : `sale` ou `rent`.
 - `form` : `contact`, `bien`, `estimation`, `offmarket`. Chaque événement de formulaire ne retient que le sien, sauf `form_error` et `generate_lead`, qui acceptent les quatre.
-- `error_code` : `turnstile`, `rate_limited`, `invalid`, `network`, `server`.
+- `error_code` : `turnstile`, `rate_limited`, `invalid`, `network`, `unavailable`, `server`.
 - `page_type` : les seize valeurs de `pageType.ts` (`home`, `listing_sale`, `listing_rent`, `property`, `estimate`, `contact`, `offmarket`, `selling`, `invest`, `agency`, `neighborhood_index`, `neighborhood`, `blog_index`, `blog_post`, `legal`, `not_found`).
 - `cta` téléphone : `nav_phone`, `footer_phone`, `contact_phone`, `property_phone`, `property_mobile_phone`, `listing_phone`, `neighborhood_phone`, `legal_phone`.
 - `cta` e-mail : `footer_email`, `contact_email`, `property_email`, `legal_email`. Ce sont des jetons, jamais une adresse.

@@ -1,5 +1,7 @@
 # D2-A : diagnostic et recette des formulaires Hamac
 
+> **Mise à jour du 08/12/2026** : la recette réelle du § 6 (envois en production) n'est plus applicable, car chaque envoi notifie les agents. Recette remplacée par l'environnement isolé : voir `docs/recette-formulaires-2026-12-08.md` et `scripts/recette-formulaires/`.
+
 Document établi le 2026-12-01. Il ne contient aucune donnée personnelle. Ni commit ni déploiement.
 
 ## 1. Résultats T1 (exécutés le 01/12)
