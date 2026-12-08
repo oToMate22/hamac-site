@@ -17,8 +17,13 @@ export type Validated =
 
 export const FORM_KINDS: FormKind[] = ["contact", "bien", "estimation", "offmarket"]
 
-/** Lettres Unicode + apostrophes + traits d'union + espaces. Jamais de chiffre. */
-const NAME_RE = /^[\p{L}][\p{L}'’\- ]*$/u
+/**
+ * Lettres Unicode + apostrophes + traits d'union + espaces. Jamais de chiffre.
+ * Un point est admis seulement juste après une lettre et suivi d'un espace ou de la fin
+ * (initiales : « J. Dupont », « Jean-P. Martin », « St. Pierre ») : une adresse de site
+ * comme « www.site.com » reste refusée.
+ */
+const NAME_RE = /^\p{L}(?:[\p{L}'’\- ]|(?<=\p{L})\.(?= |$))*$/u
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
 const BIEN_REF_RE = /^[a-z0-9][a-z0-9-]{0,39}$/i
 /** Domaines jetables déjà observés dans le spam Hamac. Extensible. */
@@ -44,7 +49,7 @@ function checkName(value: unknown, field: string, errors: FieldError[]): string 
     return ""
   }
   if (/\d/.test(clean) || !NAME_RE.test(clean)) {
-    errors.push({ field, message: "Nom invalide : lettres, espaces, apostrophes et traits d’union uniquement." })
+    errors.push({ field, message: "Nom invalide : lettres, espaces, apostrophes, traits d’union et initiales (J. Dupont) uniquement." })
     return ""
   }
   return clean

@@ -57,7 +57,7 @@ export const LISTING_KINDS = ['sale', 'rent'] as const
 
 export const FORM_KINDS = ['contact', 'bien', 'estimation', 'offmarket'] as const
 
-export const ERROR_CODES = ['turnstile', 'rate_limited', 'invalid', 'network', 'server'] as const
+export const ERROR_CODES = ['turnstile', 'rate_limited', 'invalid', 'network', 'unavailable', 'server'] as const
 
 export const PAGE_TYPES = [
   'home',
