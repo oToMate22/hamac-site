@@ -38,6 +38,8 @@ function redirectToFr() {
 export default defineConfig({
   base: '/fr/',
   define: {
+    // Préversions Vercel : bloquer les envois de formulaires vers la base de production.
+    'import.meta.env.VERCEL_ENV': JSON.stringify(process.env.VERCEL_ENV ?? ''),
     'import.meta.env.VERCEL_PROJECT_PRODUCTION_URL': JSON.stringify(
       process.env.VERCEL_PROJECT_PRODUCTION_URL ?? '',
     ),

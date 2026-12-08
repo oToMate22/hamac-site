@@ -19,14 +19,17 @@
 --          même si notify-lead est totalement injoignable (signalement 100 % SQL),
 --        - relance notify-lead s'il reste des envois dus.
 --   Doublons : une ligne unique par (table, demande, type), réservation exclusive
---   (FOR UPDATE SKIP LOCKED), et clé d'idempotence Resend stable par ligne.
+--   (FOR UPDATE SKIP LOCKED) avec jeton de réservation (une exécution périmée ne peut
+--   plus écrire de résultat), et clé d'idempotence Resend stable par (table, demande, type),
+--   identique en mode normal et en mode compatibilité. Resend conserve ces clés 24 h.
+--   Alerte « échec définitif » : reprise persistante (bail + délai croissant), une seule fois.
 --
 -- Aucune donnée personnelle dans les nouvelles tables (identifiants, statuts, codes).
 -- Les tables des formulaires et submit-form ne changent pas.
 -- Authentification trigger/cron -> notify-lead : clé secrète `sb_secret_…` si le secret
 -- Vault `notify_secret_key` existe (recommandation Supabase), sinon l'ancienne clé
 -- `service_role` (comportement actuel). Voir docs/fiabilisation-formulaires.md.
--- Retour arrière : supabase/fiabilisation/rollback.sql.
+-- Retour arrière : supabase/fiabilisation/rollback-1-drain.sql puis rollback-2-finalize.sql.
 
 -- ── Réglages (schéma privé, non exposé) ────────────────────────────────────
 create table if not exists private.notification_settings (
@@ -34,9 +37,14 @@ create table if not exists private.notification_settings (
   endpoint text not null default 'https://lxkhozdshbpdjnanbnzi.supabase.co/functions/v1/notify-lead',
   started_at timestamptz not null default pg_catalog.now(),
   escalate_after interval not null default interval '30 minutes',
-  stale_after interval not null default interval '10 minutes'
+  stale_after interval not null default interval '10 minutes',
+  backfill_enabled boolean not null default true
 );
-insert into private.notification_settings (id) values (true) on conflict (id) do nothing;
+alter table private.notification_settings add column if not exists backfill_enabled boolean not null default true;
+-- (Ré)application : le filet de sécurité ne reprend que les demandes reçues À PARTIR de
+-- maintenant. Les demandes reçues entre-temps en mode compatibilité ont déjà été envoyées.
+insert into private.notification_settings (id) values (true)
+on conflict (id) do update set started_at = pg_catalog.now(), backfill_enabled = true;
 revoke all on private.notification_settings from public, anon, authenticated;
 
 -- ── Suivi des envois ───────────────────────────────────────────────────────
@@ -52,16 +60,26 @@ create table if not exists public.lead_notifications (
   max_attempts integer not null default 6 check (max_attempts between 1 and 20),
   next_attempt_at timestamptz not null default pg_catalog.now(),
   claimed_at timestamptz,
+  claim_token uuid,
+  first_attempt_at timestamptz,
   sent_at timestamptz,
   last_http integer,
   last_error text check (last_error is null or length(last_error) <= 60),
   provider_id text check (provider_id is null or length(provider_id) <= 100),
   escalated_at timestamptz,
   alerted_at timestamptz,
+  alert_attempts integer not null default 0 check (alert_attempts >= 0),
+  alert_next_at timestamptz,
   created_at timestamptz not null default pg_catalog.now(),
   updated_at timestamptz not null default pg_catalog.now(),
   constraint lead_notifications_unique unique (source_table, row_id, kind)
 );
+
+-- Ré-application sur une table conservée par un retour arrière.
+alter table public.lead_notifications add column if not exists claim_token uuid;
+alter table public.lead_notifications add column if not exists first_attempt_at timestamptz;
+alter table public.lead_notifications add column if not exists alert_attempts integer not null default 0;
+alter table public.lead_notifications add column if not exists alert_next_at timestamptz;
 
 create index if not exists lead_notifications_due_idx
   on public.lead_notifications (next_attempt_at)
@@ -178,11 +196,12 @@ begin
     when others then
       raise warning 'notify_form: suivi non créé (%), repris par le filet de sécurité', sqlerrm;
   end;
-  -- 2. Chemin rapide. `record` reste envoyé pour compatibilité avec l'ancienne notify-lead.
+  -- 2. Chemin rapide : identifiants seulement (aucune donnée personnelle dans la file pg_net).
+  --    La présence de `id` signale à notify-lead le circuit suivi (jamais le mode compatibilité).
   --    Jamais bloquant : quelle que soit l'erreur, la demande est enregistrée.
   begin
     perform private.notification_kick(
-      jsonb_build_object('table', TG_TABLE_NAME, 'id', new.id, 'record', to_jsonb(new))
+      jsonb_build_object('table', TG_TABLE_NAME, 'id', new.id)
     );
   exception
     when others then
@@ -224,6 +243,8 @@ begin
      set status = 'sending',
          attempts = n.attempts + 1,
          claimed_at = pg_catalog.now(),
+         claim_token = pg_catalog.gen_random_uuid(),
+         first_attempt_at = coalesce(n.first_attempt_at, pg_catalog.now()),
          updated_at = pg_catalog.now()
     from due
    where n.id = due.id
@@ -233,8 +254,12 @@ $$;
 
 -- Enregistre le résultat d'une tentative. p_outcome : sent | retry | dead | skipped.
 -- Renvoie le statut final (une tentative « retry » au-delà de max_attempts devient « dead »).
+-- Fencing : seul le détenteur du jeton de la réservation EN COURS peut écrire. Une exécution
+-- périmée (réservation libérée puis reprise) reçoit 'stale' et ne modifie rien.
+drop function if exists public.notification_complete(uuid, text, integer, text, text);
 create or replace function public.notification_complete(
   p_id uuid,
+  p_claim_token uuid,
   p_outcome text,
   p_http integer default null,
   p_error text default null,
@@ -254,9 +279,8 @@ begin
   if not found then
     return null;
   end if;
-  -- Une réservation libérée (fonction trop lente) puis reprise ne doit pas être écrasée.
-  if v_row.status <> 'sending' then
-    return v_row.status;
+  if v_row.status <> 'sending' or v_row.claim_token is distinct from p_claim_token then
+    return 'stale';
   end if;
 
   if p_outcome = 'sent' then
@@ -283,12 +307,45 @@ begin
          sent_at = case when v_status = 'sent' then pg_catalog.now() else sent_at end,
          next_attempt_at = case when v_status = 'failed' then pg_catalog.now() + v_delay else next_attempt_at end,
          claimed_at = null,
+         claim_token = null,
          last_http = p_http,
          last_error = left(p_error, 60),
          provider_id = coalesce(left(p_provider_id, 100), provider_id),
          updated_at = pg_catalog.now()
    where id = p_id;
   return v_status;
+end;
+$$;
+
+-- Réserve les alertes « échec définitif agence » à (re)envoyer. Le délai posé à la réservation
+-- sert de bail : aucune autre exécution ne la reprend avant son échéance. 12 essais au plus
+-- (environ 2 jours) ; le signalement SQL dans delivery_failures existe déjà indépendamment.
+create or replace function public.notification_claim_alerts(p_limit integer default 10)
+returns setof public.lead_notifications
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $$
+begin
+  return query
+  with due as (
+    select n.id
+      from public.lead_notifications n
+     where n.kind = 'agency' and n.status = 'dead' and n.alerted_at is null
+       and n.alert_attempts < 12
+       and coalesce(n.alert_next_at, pg_catalog.now()) <= pg_catalog.now()
+     order by n.created_at
+     limit greatest(1, least(coalesce(p_limit, 10), 50))
+     for update skip locked
+  )
+  update public.lead_notifications n
+     set alert_attempts = n.alert_attempts + 1,
+         alert_next_at = pg_catalog.now()
+           + least(interval '6 hours', interval '5 minutes' * (2 ^ n.alert_attempts)::integer),
+         updated_at = pg_catalog.now()
+    from due
+   where n.id = due.id
+  returning n.*;
 end;
 $$;
 
@@ -323,18 +380,20 @@ begin
   select * into v_settings from private.notification_settings where id;
 
   -- 1. Demandes sans suivi (trigger en échec) depuis la mise en service, sur 7 jours.
+  --    Désactivé pendant un retour arrière (les nouvelles demandes partent en mode compatibilité).
   for r in
     select 'leads' as t, l.id, l.type_contact as tc from public.leads l
-     where l.created_at >= greatest(v_settings.started_at, pg_catalog.now() - interval '7 days')
+     where v_settings.backfill_enabled
+       and l.created_at >= greatest(v_settings.started_at, pg_catalog.now() - interval '7 days')
        and l.type_contact is not null
        and not exists (select 1 from public.lead_notifications n where n.source_table = 'leads' and n.row_id = l.id)
     union all
     select 'estimation_submissions', e.id, null from public.estimation_submissions e
-     where e.created_at >= greatest(v_settings.started_at, pg_catalog.now() - interval '7 days')
+     where v_settings.backfill_enabled and e.created_at >= greatest(v_settings.started_at, pg_catalog.now() - interval '7 days')
        and not exists (select 1 from public.lead_notifications n where n.source_table = 'estimation_submissions' and n.row_id = e.id)
     union all
     select 'offmarket_submissions', o.id, null from public.offmarket_submissions o
-     where o.created_at >= greatest(v_settings.started_at, pg_catalog.now() - interval '7 days')
+     where v_settings.backfill_enabled and o.created_at >= greatest(v_settings.started_at, pg_catalog.now() - interval '7 days')
        and not exists (select 1 from public.lead_notifications n where n.source_table = 'offmarket_submissions' and n.row_id = o.id)
   loop
     v_backfilled := v_backfilled + private.notification_enqueue(r.t, r.id, r.tc);
@@ -343,12 +402,13 @@ begin
   -- 2. Réservations bloquées (fonction interrompue) : remises en file.
   update public.lead_notifications
      set status = case when attempts >= max_attempts then 'dead' else 'failed' end,
-         claimed_at = null, last_error = 'stale_claim', next_attempt_at = pg_catalog.now(),
+         claimed_at = null, claim_token = null, last_error = 'stale_claim', next_attempt_at = pg_catalog.now(),
          updated_at = pg_catalog.now()
    where status = 'sending' and claimed_at < pg_catalog.now() - v_settings.stale_after;
   get diagnostics v_released = row_count;
 
-  -- 3. Signalement unique dans delivery_failures (tableau de bord), sans dépendre de notify-lead.
+  -- 3. Signalement unique dans delivery_failures (tableau de bord), sans dépendre de notify-lead
+  --    ni de Resend. Concerne l'agence (stage agency_notify) ET l'accusé (prospect_confirm).
   for r in
     update public.lead_notifications
        set escalated_at = pg_catalog.now(), updated_at = pg_catalog.now()
@@ -370,10 +430,12 @@ begin
     v_escalated := v_escalated + 1;
   end loop;
 
-  -- 4. Relance s'il reste des envois dus (une demande sans chemin rapide attend 1 min).
+  -- 4. Relance s'il reste des envois ou des alertes dus (une demande sans chemin rapide attend 1 min).
   select count(*) into v_due from public.lead_notifications
    where (status = 'pending' and created_at < pg_catalog.now() - interval '1 minute')
-      or (status = 'failed' and next_attempt_at <= pg_catalog.now());
+      or (status = 'failed' and next_attempt_at <= pg_catalog.now())
+      or (kind = 'agency' and status = 'dead' and alerted_at is null and alert_attempts < 12
+          and coalesce(alert_next_at, pg_catalog.now()) <= pg_catalog.now());
   if v_due > 0 then
     v_kicked := private.notification_kick(jsonb_build_object('mode', 'sweep'));
   end if;
@@ -395,6 +457,7 @@ as $$
     'pending_over_30min', count(*) filter (where status in ('pending', 'sending', 'failed') and created_at < pg_catalog.now() - interval '30 minutes'),
     'dead_agency', count(*) filter (where status = 'dead' and kind = 'agency'),
     'dead_prospect', count(*) filter (where status = 'dead' and kind = 'prospect'),
+    'alerts_unsent', count(*) filter (where status = 'dead' and kind = 'agency' and alerted_at is null),
     'sent_24h', count(*) filter (where status = 'sent' and sent_at > pg_catalog.now() - interval '24 hours'),
     'oldest_open', min(created_at) filter (where status in ('pending', 'sending', 'failed'))
   )
@@ -408,11 +471,13 @@ revoke all on function private.notification_headers() from public, anon, authent
 revoke all on function private.notification_kick(jsonb) from public, anon, authenticated;
 revoke all on function private.notification_sweep() from public, anon, authenticated;
 revoke all on function public.notification_claim(text, uuid, integer) from public, anon, authenticated;
-revoke all on function public.notification_complete(uuid, text, integer, text, text) from public, anon, authenticated;
+revoke all on function public.notification_complete(uuid, uuid, text, integer, text, text) from public, anon, authenticated;
+revoke all on function public.notification_claim_alerts(integer) from public, anon, authenticated;
 revoke all on function public.notification_mark_alerted(uuid) from public, anon, authenticated;
 revoke all on function public.notification_health() from public, anon, authenticated;
 grant execute on function public.notification_claim(text, uuid, integer) to service_role;
-grant execute on function public.notification_complete(uuid, text, integer, text, text) to service_role;
+grant execute on function public.notification_complete(uuid, uuid, text, integer, text, text) to service_role;
+grant execute on function public.notification_claim_alerts(integer) to service_role;
 grant execute on function public.notification_mark_alerted(uuid) to service_role;
 grant execute on function public.notification_health() to service_role;
 

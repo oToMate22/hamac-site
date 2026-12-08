@@ -2,9 +2,22 @@
 // Panne, reprise, idempotence, non-duplication, escalade, alerte, clés, retour arrière.
 // Usage : node fiabilite-tests.mjs > resultats.json   (journal lisible sur stderr)
 import { execFileSync } from "node:child_process"
+import { createHmac } from "node:crypto"
 import { readFileSync } from "node:fs"
 
 const BASE = "http://127.0.0.1:54399"
+// Après recréation du conteneur edge, Node réutilise parfois une connexion keep-alive vers
+// l'ancien conteneur (ECONNRESET) : une seule nouvelle tentative, sur cette erreur seulement.
+const nativeFetch = globalThis.fetch
+globalThis.fetch = async (...args) => {
+  try {
+    return await nativeFetch(...args)
+  } catch (e) {
+    if (e?.cause?.code !== "ECONNRESET") throw e
+    await new Promise((r) => setTimeout(r, 500))
+    return nativeFetch(...args)
+  }
+}
 const DIR = new URL(".", import.meta.url).pathname
 const ROOT = new URL("../../", import.meta.url).pathname
 const keys = Object.fromEntries(
@@ -30,6 +43,23 @@ const setEndpoint = (ep) => sql(`update private.notification_settings set endpoi
 const sweep = () => JSON.parse(sql("select private.notification_sweep()"))
 const backdate = (id, interval) => sql(`update public.lead_notifications set created_at = created_at - interval '${interval}', next_attempt_at = least(next_attempt_at, now()) where row_id='${id}'`)
 const dueNow = (id) => sql(`update public.lead_notifications set next_attempt_at = now() where row_id='${id}' and status='failed'`)
+const psqlForce = (file) =>
+  execFileSync("sh", ["-c", `(echo "select set_config('hamac.rollback_force','on',false);"; cat "${file}") | docker exec -i hamac-recette-db psql -q -v ON_ERROR_STOP=1 -U postgres -d postgres`], { encoding: "utf8" })
+const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url")
+const signJwt = (payload, secret = keys.JWT_SECRET, alg = "HS256") => {
+  const h = b64({ alg, typ: "JWT" }), p = b64(payload)
+  return alg === "none" ? `${h}.${p}.` : `${h}.${p}.${createHmac("sha256", secret).update(`${h}.${p}`).digest("base64url")}`
+}
+const bearer = (t) => ({ authorization: `Bearer ${t}`, apikey: t })
+const svcRpc = async (fn, args) => {
+  const res = await fetch(`${BASE}/rest/v1/rpc/${fn}`, { method: "POST", headers: { "content-type": "application/json", ...SERVICE }, body: JSON.stringify(args) })
+  return { status: res.status, body: await res.json().catch(() => null) }
+}
+const reloadSchema = async () => { sql("notify pgrst, 'reload schema'"); await sleep(2000) }
+const ROLLBACK1 = `${ROOT}supabase/fiabilisation/rollback-1-drain.sql`
+const ROLLBACK2 = `${ROOT}supabase/fiabilisation/rollback-2-finalize.sql`
+const MIGRATION = `${ROOT}supabase/migrations/20261209090000_lead_notifications.sql`
+const openCount = () => Number(sql("select count(*) from public.lead_notifications where status in ('pending','sending','failed')"))
 const edge = (env = {}) => {
   execFileSync("bash", [`${DIR}edge.sh`], { env: { ...process.env, ...env }, stdio: "ignore" })
 }
@@ -71,7 +101,7 @@ sql("select cron.alter_job(jobid, active := false) from cron.job where jobname='
   const n = notifs(r.body?.id)
   const mails = outboxTo(M("f1"))
   check("f1.suivi", "2 lignes de suivi « sent », 1 tentative chacune, id Resend conservé", n.agency?.status === "sent" && n.prospect?.status === "sent" && n.agency.attempts === 1 && n.prospect.attempts === 1 && n.agency.provider, n)
-  check("f1.unique", "1 seul accusé, clé Idempotency-Key hamac-notif-<id de suivi>", mails.length === 1 && /^hamac-notif-[0-9a-f-]{36}$/.test(mails[0].idempotency_key), mails.map((m) => m.idempotency_key))
+  check("f1.unique", "1 seul accusé, clé Idempotency-Key hamac-notif-<table>-<demande>-<type>", mails.length === 1 && mails[0].idempotency_key === `hamac-notif-leads-${r.body?.id}-prospect`, mails.map((m) => m.idempotency_key))
 }
 
 // ── F2. notify-lead inaccessible : demande conservée, reprise par le filet ───
@@ -113,22 +143,29 @@ sql("select cron.alter_job(jobid, active := false) from cron.job where jobname='
   check("f3.rattrapage", "envoi tardif réussi ensuite, sans nouveau signalement", n.agency?.status === "sent" && n.agency.escalated && failures() === f2, n)
 }
 
-// ── F4. Concurrence : 5 appels simultanés → 1 seul e-mail par type ──────────
+// ── F4. Concurrence : 20 appels + 3 balayages simultanés → 1 seul e-mail par type ─
 {
   setEndpoint(DEAD_EP)
   const r = await submit("offmarket", { first_name: "Recette", last_name: "Concurrence", email: M("f4"), phone: "0600000000", sector: "Écully" })
   await sleep(2000)
   setEndpoint(LOCAL_EP)
-  const calls = await Promise.all([1, 2, 3, 4, 5].map(() => notifyLead({ table: "offmarket_submissions", id: r.body.id }, SERVICE)))
+  sql(`update public.lead_notifications set created_at = created_at - interval '2 minutes' where row_id='${r.body.id}'`)
+  const calls = await Promise.all([
+    ...Array.from({ length: 20 }, () => notifyLead({ table: "offmarket_submissions", id: r.body.id }, SERVICE)),
+    ...Array.from({ length: 3 }, () => notifyLead({ mode: "sweep" }, SERVICE)),
+  ])
   await sleep(1000)
-  const processed = calls.reduce((acc, c) => acc + (c.body?.processed?.length ?? 0), 0)
+  const processed = calls.reduce((acc, c) => acc + (c.body?.processed?.filter((p) => p.status === "sent").length ?? 0), 0)
   const n = notifs(r.body.id)
   const agency = lines("RECETTE-OUTBOX").filter((m) => m.to.includes(AGENCE) && m.headers?.["X-Entity-Ref-ID"] === r.body.id)
-  check("f4.concurrence", "5 appels parallèles : 2 envois au total (1 agence, 1 accusé), aucun doublon", processed === 2 && agency.length === 1 && outboxTo(M("f4")).length === 1 && n.agency.attempts === 1, { statuses: calls.map((c) => c.status), processed, agency: agency.length })
+  check("f4.concurrence", "23 appels parallèles (dont 3 balayages) : 2 envois au total (1 agence, 1 accusé), aucun doublon", processed === 2 && agency.length === 1 && outboxTo(M("f4")).length === 1 && n.agency.attempts === 1, { statuses: calls.map((c) => c.status), processed, agency: agency.length })
   const again = await notifyLead({ table: "offmarket_submissions", id: r.body.id }, SERVICE)
   check("f4.rejeu", "rappel après envoi : rien à traiter", again.status === 200 && again.body?.processed?.length === 0, again.body)
+  const replays0 = lines("RECETTE-REPLAY").length
   const legacy = await notifyLead({ table: "offmarket_submissions", record: { id: r.body.id } }, SERVICE)
-  check("f4.compat", "ancien format { table, record } accepté (transition)", legacy.status === 200 && legacy.body?.processed?.length === 0, legacy.body)
+  await sleep(500)
+  const agencyAfter = lines("RECETTE-OUTBOX").filter((m) => m.to.includes(AGENCE) && m.headers?.["X-Entity-Ref-ID"] === r.body.id)
+  check("f4.compat", "transition : ancien format reçu pour une demande déjà envoyée → même clé d'idempotence, Resend rejoue, aucun 2e e-mail", legacy.status === 200 && legacy.body?.mode === "legacy" && agencyAfter.length === 1 && outboxTo(M("f4")).length === 1 && lines("RECETTE-REPLAY").length === replays0 + 2, legacy.body)
 }
 
 // ── F5. Réponse Resend perdue après acceptation → pas de second e-mail ──────
@@ -220,7 +257,7 @@ sql("select cron.alter_job(jobid, active := false) from cron.job where jobname='
   const r = await submit("contact", contact("f11"))
   await sleep(3000)
   const before = notifs(r.body.id)
-  sql(`select vault.create_secret('${keys.SERVICE_KEY}','service_role')`)
+  sql(`select vault.create_secret('${keys.VAULT_SERVICE_KEY}','service_role')`)
   backdate(r.body.id, "2 minutes")
   sweep()
   await sleep(4000)
@@ -247,6 +284,28 @@ sql("select cron.alter_job(jobid, active := false) from cron.job where jobname='
   const none = await notifyLead({ mode: "sweep" }, {})
   const ok = await notifyLead({ mode: "sweep" }, { apikey: keys.SB_SECRET })
   check("f13.auth", "anon 403, publishable 403, sb_secret inconnue 401, sans clé 401, sb_secret valide 200", anon.status === 403 && pub.status === 403 && wrong.status === 401 && none.status === 401 && ok.status === 200, [anon.status, pub.status, wrong.status, none.status, ok.status])
+  // Sans verify_jwt (mauvaise configuration simulée) : la fonction se défend seule.
+  edge({ RECETTE_NOTIFY_VERIFY_JWT: "0" })
+  const exp = Math.floor(Date.now() / 1000) + 3600
+  const forged = await notifyLead({ mode: "sweep" }, bearer(signJwt({ role: "service_role", exp }, "mauvais-secret-de-test-0123456789")))
+  const algNone = await notifyLead({ mode: "sweep" }, bearer(signJwt({ role: "service_role", exp }, "", "none")))
+  const expired = await notifyLead({ mode: "sweep" }, bearer(signJwt({ role: "service_role", exp: Math.floor(Date.now() / 1000) - 60 })))
+  const anonNoGw = await notifyLead({ mode: "sweep" }, bearer(keys.ANON_KEY))
+  const garbage = await notifyLead({ mode: "sweep" }, bearer("pas-un-jwt"))
+  const vault = await notifyLead({ mode: "sweep" }, bearer(keys.VAULT_SERVICE_KEY))
+  const otherValid = await notifyLead({ mode: "sweep" }, bearer(signJwt({ role: "service_role", iat: 1700000000, exp })))
+  check("f13.forge", "verify_jwt désactivé : JWT falsifié, alg none, expiré, anon et non-JWT refusés (403) ; clé Vault distincte et autre JWT authentique acceptés (200)",
+    [forged, algNone, expired, anonNoGw, garbage].every((x) => x.status === 403) && vault.status === 200 && otherValid.status === 200,
+    [forged.status, algNone.status, expired.status, anonNoGw.status, garbage.status, vault.status, otherValid.status])
+  // Avant migration (table de suivi absente du cache) : la vérification de signature tient toujours.
+  sql("alter table public.lead_notifications rename to lead_notifications_masquee")
+  await reloadSchema()
+  const forgedPre = await notifyLead({ table: "leads", record: { id: "00000000-0000-0000-0000-000000000000" } }, bearer(signJwt({ role: "service_role", exp }, "mauvais-secret-de-test-0123456789")))
+  const validPre = await notifyLead({ table: "leads", record: { id: "00000000-0000-0000-0000-000000000000" } }, bearer(signJwt({ role: "service_role", iat: 1600000000, exp })))
+  sql("alter table public.lead_notifications_masquee rename to lead_notifications")
+  await reloadSchema()
+  check("f13.forge_avant_migration", "table de suivi absente : JWT falsifié refusé (403), JWT authentique accepté (demande inconnue → 404)", forgedPre.status === 403 && validPre.status === 404, [forgedPre, validPre])
+  edge()
   const bad = await notifyLead({ table: "users", id: "x" }, SERVICE)
   const badId = await notifyLead({ table: "leads", id: "1 or 1=1" }, SERVICE)
   check("f13.input", "table inconnue et identifiant non UUID refusés (400)", bad.status === 400 && badId.status === 400, [bad.body, badId.body])
@@ -256,7 +315,7 @@ sql("select cron.alter_job(jobid, active := false) from cron.job where jobname='
 {
   const anon = { apikey: keys.ANON_KEY, authorization: `Bearer ${keys.ANON_KEY}`, "content-type": "application/json" }
   const sel = await fetch(`${BASE}/rest/v1/lead_notifications?select=id&limit=1`, { headers: anon })
-  const rpcs = await Promise.all(["notification_claim", "notification_complete", "notification_mark_alerted", "notification_health"].map((fn) =>
+  const rpcs = await Promise.all(["notification_claim", "notification_complete", "notification_claim_alerts", "notification_mark_alerted", "notification_health"].map((fn) =>
     fetch(`${BASE}/rest/v1/rpc/${fn}`, { method: "POST", headers: anon, body: "{}" }).then((x) => x.status)))
   check("f14.droits", "lead_notifications et fonctions de suivi interdites à anon", sel.status >= 401 && rpcs.every((s) => s >= 401), [sel.status, ...rpcs])
   const health = JSON.parse(sql("select public.notification_health()"))
@@ -274,30 +333,202 @@ sql("select cron.alter_job(jobid, active := false) from cron.job where jobname='
   check("f15.a2", "base indisponible → 503 unavailable ; rétablie → 200", r.status === 503 && r.body?.error === "unavailable" && r2.status === 200, [r, r2.status])
 }
 
-// ── F16. Retour arrière puis ré-application de la migration ────────────────
+// ── F16. Fencing : une réservation périmée ne peut pas écraser la suivante ──
 {
-  psqlFile(`${ROOT}supabase/fiabilisation/rollback.sql`)
-  const def = sql("select pg_get_functiondef('private.notify_form_submission()'::regprocedure)")
-  const job = sql("select count(*) from cron.job where jobname='hamac-lead-notifications'")
-  check("f16.rollback", "rollback.sql : trigger d'origine restauré, tâche cron retirée, données conservées", def.includes("notify_form: vault secret service_role absent") && job === "0" && Number(sql("select count(*) from public.lead_notifications")) > 0, { job })
-  // F17. Nouvelle fonction + ancien trigger (état pendant le déploiement et après retour arrière SQL).
-  // Le réseau de la base est interne : l'appel du trigger d'origine vers la prod échoue sans sortir.
+  setEndpoint(DEAD_EP)
+  const r = await submit("contact", contact("f16"))
   await sleep(2000)
-  const before = lines("RECETTE-OUTBOX").length
-  const rl = await submit("contact", contact("f17"))
-  const legacy = await notifyLead({ table: "leads", record: { id: rl.body?.id } }, SERVICE)
+  const a = await svcRpc("notification_claim", { p_table: "leads", p_row_id: r.body.id })
+  const tokenA = a.body?.find((d) => d.kind === "agency")?.claim_token
+  const idA = a.body?.find((d) => d.kind === "agency")?.id
+  sql(`update public.lead_notifications set claimed_at = now() - interval '11 minutes' where row_id='${r.body.id}'`)
+  sweep() // libère (stale_claim)
+  dueNow(r.body.id)
+  const b = await svcRpc("notification_claim", { p_table: "leads", p_row_id: r.body.id })
+  const tokenB = b.body?.find((d) => d.kind === "agency")?.claim_token
+  const late = await svcRpc("notification_complete", { p_id: idA, p_claim_token: tokenA, p_outcome: "dead", p_error: "ancienne_execution" })
+  const nul = await svcRpc("notification_complete", { p_id: idA, p_claim_token: null, p_outcome: "dead" })
+  const mid = notifs(r.body.id).agency
+  const good = await svcRpc("notification_complete", { p_id: idA, p_claim_token: tokenB, p_outcome: "sent" })
+  const replay = await svcRpc("notification_complete", { p_id: idA, p_claim_token: tokenB, p_outcome: "dead" })
+  check("f16.fencing", "jeton périmé ou absent → 'stale', aucune écriture ; seul le jeton courant enregistre ; rejeu après clôture refusé",
+    tokenA && tokenB && tokenA !== tokenB && late.body === "stale" && nul.body === "stale" && mid.status === "sending" && good.body === "sent" && replay.body === "stale" && notifs(r.body.id).agency.status === "sent",
+    { late: late.body, nul: nul.body, mid: mid.status, good: good.body, replay: replay.body })
+  sql(`update public.lead_notifications set status='skipped' where row_id='${r.body.id}' and kind='prospect'`)
+  setEndpoint(LOCAL_EP)
+}
+
+// ── F17. Cache de schéma périmé : un 404 ne déclenche jamais d'envoi direct ──
+{
+  sql("alter function public.notification_claim(text, uuid, integer) rename to notification_claim_masquee")
+  await reloadSchema()
+  const r = await submit("contact", contact("f17"))
+  await sleep(3000)
+  const direct = await notifyLead({ table: "leads", id: r.body.id }, SERVICE)
+  const during = notifs(r.body.id)
+  check("f17.cache", "fonction de réservation introuvable (cache périmé) : 503, aucun e-mail, suivi conservé « pending »", direct.status === 503 && outboxTo(M("f17")).length === 0 && during.agency?.status === "pending", { direct, during })
+  sql("alter function public.notification_claim_masquee(text, uuid, integer) rename to notification_claim")
+  await reloadSchema()
+  backdate(r.body.id, "2 minutes")
+  sweep()
+  await sleep(4000)
+  check("f17.reprise", "cache rétabli : envoi par le balayage, une seule fois", notifs(r.body.id).agency?.status === "sent" && outboxTo(M("f17")).length === 1, notifs(r.body.id))
+}
+
+// ── F18. Resend a accepté mais le résultat n'a pas été enregistré ───────────
+{
+  sql("revoke execute on function public.notification_complete(uuid, uuid, text, integer, text, text) from service_role")
+  await reloadSchema()
+  const r = await submit("contact", contact("f18"))
+  await sleep(3000)
+  const stuck = notifs(r.body.id)
+  sql("grant execute on function public.notification_complete(uuid, uuid, text, integer, text, text) to service_role")
+  await reloadSchema()
+  sql(`update public.lead_notifications set claimed_at = now() - interval '11 minutes', created_at = created_at - interval '2 minutes' where row_id='${r.body.id}'`)
+  const s = sweep()
+  await sleep(4000)
+  const n = notifs(r.body.id)
+  check("f18.non_enregistre", "envoi accepté sans résultat enregistré → reste « sending », libéré, renvoyé avec la même clé → Resend rejoue, 1 seul e-mail",
+    stuck.prospect?.status === "sending" && s.released === 2 && n.prospect?.status === "sent" && n.prospect.attempts === 2 && outboxTo(M("f18")).length === 1 && replaysTo(M("f18")).length === 1,
+    { stuck, s, n, sent: outboxTo(M("f18")).length })
+}
+
+// ── F19. Au-delà de la conservation des clés Resend (24 h) : doublon possible ──
+{
+  edge({ RECETTE_IDEM_TTL_MS: "3000" }) // 24 h ramenées à 3 s
+  const r = await submit("contact", contact("lostresponse-f19"))
+  await sleep(4000)
+  dueNow(r.body.id)
+  sweep()
+  await sleep(4000)
+  const n = notifs(r.body.id).prospect
+  const expired = lines("RECETTE-IDEM-EXPIRED").filter((m) => m.to.includes(M("lostresponse-f19"))).length
+  check("f19.expiration", "comportement documenté : réponse perdue puis nouvel essai APRÈS expiration de la clé → 2 e-mails (doublon, jamais perte)",
+    n?.status === "sent" && outboxTo(M("lostresponse-f19")).length === 2 && expired === 1, { n, sent: outboxTo(M("lostresponse-f19")).length, expired })
+  edge()
+}
+
+// ── F20. Demande introuvable : jamais « skipped » côté agence ───────────────
+{
+  setEndpoint(DEAD_EP)
+  const r = await submit("contact", contact("f20"))
+  await sleep(2000)
+  sql(`delete from public.leads where id='${r.body.id}'`)
+  setEndpoint(LOCAL_EP)
+  const f0 = failures()
+  backdate(r.body.id, "2 minutes")
+  sweep()
+  await sleep(4000)
+  const n = notifs(r.body.id)
+  const alert = lines("RECETTE-OUTBOX").filter((m) => m.to.includes(M("alerte")) && m.text?.includes(r.body.id))
+  sweep()
+  check("f20.introuvable", "agence : « dead » record_missing + alerte « introuvable » + signalement ; accusé : skipped",
+    n.agency?.status === "dead" && n.agency.last_error === "record_missing" && n.agency.alerted && alert.length === 1 && alert[0].text.includes("introuvable") && n.prospect?.status === "skipped" && failures() === f0 + 1,
+    { n, alerts: alert.length, failures: failures() - f0 })
+}
+
+// ── F21. Alerte en échec : reprise persistante, sans doublon ───────────────
+{
+  edge({ RECETTE_NOTIFY_TO: M("agency500"), RECETTE_ALERT_TO: M("alerte-resend500") })
+  const r = await submit("contact", contact("f21"))
+  await sleep(3000)
+  sql(`update public.lead_notifications set attempts = max_attempts - 1 where row_id='${r.body.id}' and kind='agency'`)
+  dueNow(r.body.id); sweep(); await sleep(3000)
+  const afterFail = notifs(r.body.id).agency
+  const a1 = Number(sql(`select alert_attempts from public.lead_notifications where row_id='${r.body.id}' and kind='agency'`))
+  sweep(); await sleep(2500)
+  const a2 = Number(sql(`select alert_attempts from public.lead_notifications where row_id='${r.body.id}' and kind='agency'`))
+  check("f21.echec_alerte", "agence « dead », alerte refusée par Resend → non marquée envoyée, pas de nouvel essai avant le délai (bail)", afterFail.status === "dead" && !afterFail.alerted && a1 === 1 && a2 === 1, { afterFail, a1, a2 })
+  edge({ RECETTE_NOTIFY_TO: M("agency500") }) // Resend rétabli pour l'alerte
+  sql(`update public.lead_notifications set alert_next_at = now() where row_id='${r.body.id}' and kind='agency'`)
+  await Promise.all(Array.from({ length: 5 }, () => notifyLead({ mode: "sweep" }, SERVICE)))
+  sweep(); await sleep(3000)
+  const alerts = lines("RECETTE-OUTBOX").filter((m) => m.to.includes(M("alerte")) && m.text?.includes(r.body.id))
+  check("f21.reprise", "alerte reprise automatiquement : 1 seule malgré 5 balayages simultanés, marquée envoyée", alerts.length === 1 && notifs(r.body.id).agency.alerted, { alerts: alerts.length })
+  edge()
+}
+
+// ── F22. Retour arrière, étape 1 : notifications ouvertes vidangées, aucune orpheline ──
+{
+  setEndpoint(DEAD_EP)
+  const p = await submit("contact", contact("f22-pending"))
+  const f = await submit("contact", contact("f22-failed"))
+  const sd = await submit("contact", contact("f22-sending"))
+  await sleep(2000)
+  sql(`update public.lead_notifications set status='failed', attempts=2, next_attempt_at=now()+interval '1 hour', last_error='http_500' where row_id='${f.body.id}'`)
+  sql(`update public.lead_notifications set status='sending', attempts=1, claimed_at=now(), claim_token=gen_random_uuid() where row_id='${sd.body.id}'`)
+  const open0 = openCount()
+  psqlFile(ROLLBACK1)
+  let refused = ""
+  try { psqlFile(ROLLBACK2) } catch (e) { refused = String(e.stderr ?? e.message) }
+  check("f22.refus", "étape 2 refusée tant que des notifications sont ouvertes (pending, failed, sending)", open0 >= 6 && refused.includes("Retour arrière refusé") && sql("select count(*) from cron.job where jobname='hamac-lead-notifications'") === "1", { open0, refused: refused.slice(0, 160) })
+  // Nouvelle demande pendant la bascule : trigger d'origine (aucun suivi), appel ancien format.
+  const legacyDemand = await submit("contact", contact("f22-nouvelle"))
+  await sleep(1500)
+  const viaOld = await notifyLead({ table: "leads", record: { id: legacyDemand.body.id } }, bearer(keys.VAULT_SERVICE_KEY))
+  // Vidange : notify-lead rétablie, échéances avancées, réservation bloquée libérée.
+  setEndpoint(LOCAL_EP)
+  // Le temps est simulé : chaque tour avance les échéances (en réalité, au plus environ 4 h 30).
+  for (let i = 0; i < 10 && openCount() > 0; i++) {
+    sql(`update public.lead_notifications set created_at = created_at - interval '2 minutes', next_attempt_at = now() where status in ('pending','failed')`)
+    sql(`update public.lead_notifications set claimed_at = now() - interval '11 minutes' where status = 'sending'`)
+    sweep(); await sleep(3500)
+  }
+  const drained = ["f22-pending", "f22-failed", "f22-sending"].every((t) => outboxTo(M(t)).length === 1)
+  check("f22.vidange", "pendant la bascule : les 3 demandes suivies sont envoyées une fois, la nouvelle part en mode compatibilité sans suivi recréé",
+    openCount() === 0 && drained && viaOld.body?.mode === "legacy" && outboxTo(M("f22-nouvelle")).length === 1 && Object.keys(notifs(legacyDemand.body.id)).length === 0,
+    { open: openCount(), viaOld: viaOld.body, nouvelle: notifs(legacyDemand.body.id) })
+  psqlFile(ROLLBACK2)
+  const def = sql("select pg_get_functiondef('private.notify_form_submission()'::regprocedure)")
+  check("f22.finalisation", "étape 2 : trigger d'origine, tâche cron et fonctions retirées, suivi conservé", def.includes("notify_form: vault secret service_role absent") && sql("select count(*) from cron.job where jobname='hamac-lead-notifications'") === "0" && sql("select count(*) from pg_proc where proname like 'notification_%'") === "0" && Number(sql("select count(*) from public.lead_notifications")) > 0, null)
+}
+
+// ── F23. Après retour arrière : mode compatibilité, puis réapplication ───────
+{
   await sleep(1000)
-  const agencyMails = lines("RECETTE-OUTBOX").slice(before).filter((m) => m.to.includes(AGENCE))
-  check("f17.compat", "sans les fonctions de suivi, l'ancien format envoie directement agence + accusé (1 fois chacun)", legacy.status === 200 && legacy.body?.mode === "legacy" && legacy.body.processed.every((p) => p.status === "sent") && outboxTo(M("f17")).length === 1 && agencyMails.length === 1, [legacy, agencyMails.length])
+  const ids = []
+  for (const t of ["f23-a", "f23-b", "f23-c"]) {
+    const r = await submit("contact", contact(t))
+    ids.push(r.body.id)
+    const res = await notifyLead({ table: "leads", record: { id: r.body.id } }, bearer(keys.VAULT_SERVICE_KEY))
+    if (res.body?.mode !== "legacy") console.error("f23: appel compat inattendu", res)
+  }
   const sw = await notifyLead({ mode: "sweep" }, SERVICE)
   await sleep(500)
-  check("f17.sweep", "un balayage reçu sans fonctions de suivi ne fabrique aucun e-mail", sw.status === 200 && sw.body?.legacy === true && sw.body.processed.length === 0 && lines("RECETTE-OUTBOX").length === before + 2, sw)
-  psqlFile(`${ROOT}supabase/migrations/20261209090000_lead_notifications.sql`)
+  check("f23.compat", "3 demandes reçues en mode compatibilité : envoyées une fois chacune ; un balayage égaré ne fabrique rien (503)",
+    ["f23-a", "f23-b", "f23-c"].every((t) => outboxTo(M(t)).length === 1) && sw.status === 503, { sw })
+  psqlFile(MIGRATION)
+  sql("select cron.alter_job(jobid, active := false) from cron.job where jobname='hamac-lead-notifications'")
   setEndpoint(LOCAL_EP)
-  await sleep(2000) // rechargement asynchrone du cache de schéma PostgREST
-  const r = await submit("contact", contact("f16"))
+  await reloadSchema()
+  const s = sweep()
   await sleep(3000)
-  check("f16.reapply", "migration ré-appliquée sans erreur, envoi de nouveau OK", notifs(r.body.id).agency?.status === "sent", notifs(r.body.id))
+  const r = await submit("contact", contact("f23-apres"))
+  await sleep(3000)
+  check("f23.reapplication", "réapplication : aucune des 3 demandes du mode compatibilité reprise (pas de doublon), nouvelle demande suivie et envoyée",
+    s.backfilled === 0 && ids.every((i) => Object.keys(notifs(i)).length === 0) && ["f23-a", "f23-b", "f23-c"].every((t) => outboxTo(M(t)).length === 1) && notifs(r.body.id).agency?.status === "sent",
+    { s, apres: notifs(r.body.id) })
+}
+
+// ── F24. Retour arrière forcé : rien ne disparaît en silence ───────────────
+{
+  setEndpoint(DEAD_EP)
+  const r = await submit("estimation", { prenom: "Recette", nom: "Force", email: M("f24"), telephone: "0600000000", property_type: "Maison", city: "Oullins" })
+  await sleep(2000)
+  const f0 = failures()
+  psqlFile(ROLLBACK1)
+  psqlForce(ROLLBACK2)
+  const n = notifs(r.body.id)
+  check("f24.force", "étape 2 forcée : notifications restantes « dead » rollback_abandoned et signalées (2 lignes delivery_failures)",
+    n.agency?.status === "dead" && n.agency.last_error === "rollback_abandoned" && n.prospect?.status === "dead" && failures() === f0 + 2 && openCount() === 0,
+    { n, failures: failures() - f0 })
+  psqlFile(MIGRATION)
+  sql("select cron.alter_job(jobid, active := false) from cron.job where jobname='hamac-lead-notifications'")
+  setEndpoint(LOCAL_EP)
+  await reloadSchema()
+  const r2 = await submit("contact", contact("f24-apres"))
+  await sleep(3000)
+  check("f24.reapplication", "réapplication après retour arrière forcé : circuit suivi de nouveau opérationnel", notifs(r2.body.id).agency?.status === "sent", notifs(r2.body.id))
 }
 
 sql("select cron.alter_job(jobid, active := true) from cron.job where jobname='hamac-lead-notifications'")

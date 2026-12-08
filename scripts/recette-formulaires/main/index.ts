@@ -14,7 +14,10 @@ const NEW_KEYS = [
   ...Object.values(JSON.parse(Deno.env.get("SUPABASE_PUBLISHABLE_KEYS") || "{}") as Record<string, string>),
 ]
 const SECRET_KEYS = Object.values(JSON.parse(Deno.env.get("SUPABASE_SECRET_KEYS") || "{}") as Record<string, string>)
-const VERIFY_JWT: Record<string, boolean> = { "notify-lead": true, "submit-form": false }
+const VERIFY_JWT: Record<string, boolean> = {
+  "notify-lead": Deno.env.get("RECETTE_NOTIFY_VERIFY_JWT") !== "0",
+  "submit-form": false,
+}
 
 function b64urlDecode(s: string): Uint8Array {
   const pad = "==".slice(0, (4 - (s.length % 4)) % 4)

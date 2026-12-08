@@ -70,16 +70,67 @@ function jwtRole(token: string): string | null {
   }
 }
 
+async function sha256(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("")
+}
+
+/** Jetons déjà vérifiés auprès de la plateforme (empreinte → expiration), par instance. */
+const verifiedTokens = new Map<string, number>()
+const VERIFIED_TTL_MS = 10 * 60 * 1000
+
+export type CallerCheck = "ok" | "missing" | "forbidden" | "unverifiable"
+
 /**
- * Appel interne autorisé ?
- *  - nouvelle clé : en-tête `apikey` égal à l'une des clés secrètes du projet ;
- *  - ancienne clé : JWT `service_role` dans Authorization. Ce cas n'est sûr QUE si la
- *    fonction garde verify_jwt = true (la passerelle a vérifié la signature).
+ * Appel interne autorisé ? Ne dépend PAS de verify_jwt :
+ *  1. nouvelle clé : en-tête `apikey` strictement égal à une clé `sb_secret_…` du projet ;
+ *  2. ancienne clé : JWT strictement égal à SUPABASE_SERVICE_ROLE_KEY ;
+ *  3. autre JWT annonçant le rôle `service_role` (ex. secret Vault émis à une autre date) :
+ *     sa SIGNATURE est vérifiée par la plateforme elle-même (PostgREST refuse en 401 tout jeton
+ *     falsifié, expiré ou signé avec un autre secret), puis mise en cache 10 min.
+ *     Le rôle n'est lu dans le jeton qu'après cette vérification.
+ * Les fonctions n'ont pas accès au secret JWT historique : c'est la seule vérification
+ * cryptographique possible sans ajouter de secret.
  */
-export function isServiceCaller(req: Request, env: Env = Deno.env): boolean {
+export async function authorizeServiceCaller(
+  req: Request,
+  opts: { supabaseUrl: string; env?: Env; fetchImpl?: typeof fetch },
+): Promise<CallerCheck> {
+  const env = opts.env ?? Deno.env
   const apikey = req.headers.get("apikey")?.trim() ?? ""
-  if (apikey.startsWith("sb_secret_") && secretKeys(env).some((key) => safeEqual(key, apikey))) return true
+  if (apikey.startsWith("sb_secret_")) {
+    return secretKeys(env).some((key) => safeEqual(key, apikey)) ? "ok" : "forbidden"
+  }
+  if (apikey.startsWith("sb_")) return "forbidden" // clé publishable : jamais un appel de service
   const auth = req.headers.get("authorization") ?? ""
-  if (!auth.toLowerCase().startsWith("bearer ")) return false
-  return jwtRole(auth.slice(7).trim()) === "service_role"
+  if (!auth.toLowerCase().startsWith("bearer ")) return "missing"
+  const token = auth.slice(7).trim()
+  if (!token) return "missing"
+
+  const legacy = env.get("SUPABASE_SERVICE_ROLE_KEY")?.trim()
+  if (legacy && safeEqual(legacy, token)) return "ok"
+  if (jwtRole(token) !== "service_role") return "forbidden"
+
+  const fingerprint = await sha256(token)
+  const until = verifiedTokens.get(fingerprint)
+  if (until && until > Date.now()) return "ok"
+
+  let res: Response
+  try {
+    res = await (opts.fetchImpl ?? fetch)(
+      `${opts.supabaseUrl}/rest/v1/lead_notifications?select=id&limit=0`,
+      { headers: { apikey: token, Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5_000) },
+    )
+  } catch {
+    return "unverifiable"
+  }
+  await res.body?.cancel()
+  // 200 : signature valide et droit de lecture du service. 404 (table absente du cache, avant la
+  // migration) : la requête a passé la vérification du jeton, qui précède la résolution du chemin.
+  if (res.status === 200 || res.status === 404) {
+    verifiedTokens.set(fingerprint, Date.now() + VERIFIED_TTL_MS)
+    return "ok"
+  }
+  if (res.status === 401 || res.status === 403) return "forbidden"
+  return "unverifiable"
 }

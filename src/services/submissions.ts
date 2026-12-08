@@ -7,6 +7,7 @@
 
 import { FunctionsFetchError, FunctionsRelayError } from '@supabase/supabase-js'
 import { supabase } from '../lib/supabase'
+import { isPreviewSubmissionBlocked, PREVIEW_BLOCKED_MESSAGE } from './previewGuard'
 
 export type FormKind = 'contact' | 'bien' | 'estimation' | 'offmarket'
 
@@ -61,6 +62,7 @@ export async function submitForm(
   data: Record<string, unknown>,
   turnstileToken: string | null,
 ): Promise<string | null> {
+  if (isPreviewSubmissionBlocked(import.meta.env)) throw new SubmissionError('unavailable', PREVIEW_BLOCKED_MESSAGE)
   if (!turnstileToken) throw new SubmissionError('turnstile', MESSAGES.turnstile)
 
   try {

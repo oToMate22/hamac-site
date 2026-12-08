@@ -15,6 +15,8 @@ interface ImportMetaEnv {
   readonly VITE_TURNSTILE_SITE_KEY?: string
   readonly VITE_GA_MEASUREMENT_ID?: string
   readonly VERCEL_PROJECT_PRODUCTION_URL?: string
+  readonly VERCEL_ENV?: string
+  readonly VITE_ALLOW_PREVIEW_SUBMIT?: string
 }
 
 interface ImportMeta {

@@ -31,7 +31,7 @@ const b=o=>Buffer.from(JSON.stringify(o)).toString("base64url");
 const sign=p=>{const h=b({alg:"HS256",typ:"JWT"}),q=b(p);return h+"."+q+"."+c.createHmac("sha256",sec).update(h+"."+q).digest("base64url")};
 const exp=Math.floor(Date.now()/1000)+86400*30;
 const r=()=>c.randomBytes(18).toString("base64url");
-require("fs").writeFileSync("keys.env",`JWT_SECRET=${sec}\nANON_KEY=${sign({iss:"recette",role:"anon",exp})}\nSERVICE_KEY=${sign({iss:"recette",role:"service_role",exp})}\nSB_SECRET=sb_secret_recette_${r()}\nSB_PUBLISHABLE=sb_publishable_recette_${r()}\n`)')
+require("fs").writeFileSync("keys.env",`JWT_SECRET=${sec}\nANON_KEY=${sign({iss:"recette",role:"anon",exp})}\nSERVICE_KEY=${sign({iss:"recette",role:"service_role",exp})}\nVAULT_SERVICE_KEY=${sign({iss:"recette",role:"service_role",iat:1777334400,exp})}\nSB_SECRET=sb_secret_recette_${r()}\nSB_PUBLISHABLE=sb_publishable_recette_${r()}\n`)')
 fi
 # shellcheck disable=SC1091
 source "$W/keys.env"
@@ -67,7 +67,7 @@ for _ in $(seq 1 60); do docker exec hamac-recette-db pg_isready -U postgres -h 
 PSQL=(docker exec -i hamac-recette-db psql -q -U supabase_admin -d postgres)
 "${PSQL[@]}" -c "create extension if not exists pg_net with schema extensions" -c "create extension if not exists pg_cron" >/dev/null
 "${PSQL[@]}" < "$W/schema-recette.sql" >/dev/null 2>&1
-"${PSQL[@]}" -c "select vault.create_secret('$SERVICE_KEY','service_role')" -c "alter role authenticator with password 'recette'" \
+"${PSQL[@]}" -c "select vault.create_secret('$VAULT_SERVICE_KEY','service_role')" -c "alter role authenticator with password 'recette'" \
   -c "insert into public.delivery_journal(started_on) values (current_date) on conflict do nothing" \
   -c "revoke all on public.leads, public.estimation_submissions, public.offmarket_submissions, public.form_throttle, public.delivery_failures, public.delivery_journal, public.submission_flags from public, anon, authenticated" >/dev/null
 

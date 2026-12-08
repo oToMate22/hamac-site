@@ -24,7 +24,10 @@ const realFetch = globalThis.fetch.bind(globalThis)
 const BLOCKED = /(^|\.)resend\.com$|(^|\.)supabase\.co$|(^|\.)hamacpatrimoine\.com$/i
 const LIVE = Deno.env.get("RECETTE_RESEND_LIVE") === "1"
 const LIVE_ALLOWED = /^tristan(\+[a-z0-9-]+)?@otomateagency\.com$/i
-const sent = new Map<string, string>() // Idempotency-Key -> id Resend simulé
+// Idempotency-Key -> envoi simulé. Comme Resend : clé conservée 24 h (RECETTE_IDEM_TTL_MS),
+// même clé + même contenu = même réponse sans renvoi ; même clé + autre contenu = 409.
+const IDEM_TTL_MS = Number(Deno.env.get("RECETTE_IDEM_TTL_MS") || 86_400_000)
+const sent = new Map<string, { id: string; at: number; body: string }>()
 const attemptsByKey = new Map<string, number>()
 
 function hostOf(input: RequestInfo | URL): string {
@@ -75,10 +78,16 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise
       return realFetch(input, init)
     }
 
-    if (key && sent.has(key)) {
+    const prior = key ? sent.get(key) : undefined
+    if (prior && Date.now() - prior.at < IDEM_TTL_MS) {
+      if (prior.body !== String(init?.body ?? "")) {
+        console.log(`[RECETTE-CONFLICT] ${JSON.stringify({ key, to })}`)
+        return Response.json({ name: "invalid_idempotent_request" }, { status: 409 })
+      }
       console.log(`[RECETTE-REPLAY] ${JSON.stringify({ key, to })}`)
-      return Response.json({ id: sent.get(key) })
+      return Response.json({ id: prior.id })
     }
+    if (prior) console.log(`[RECETTE-IDEM-EXPIRED] ${JSON.stringify({ key, to })}`)
     const meta = { at: new Date().toISOString(), idempotency_key: key, attempt }
     const sentBody = { ...payload }
     delete sentBody.html
@@ -96,7 +105,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise
       return Response.json({ name: "application_error" }, { status: 500 })
     }
     const id = crypto.randomUUID()
-    if (key) sent.set(key, id)
+    if (key) sent.set(key, { id, at: Date.now(), body: String(init?.body ?? "") })
     console.log(`[RECETTE-OUTBOX] ${JSON.stringify({ ...meta, ...sentBody, html_len: payload.html?.length ?? 0 })}`)
     if (joined.includes("lostresponse") && attempt === 1) {
       throw new TypeError("mock: réponse perdue après acceptation")
