@@ -110,7 +110,7 @@ Pile locale Docker (schéma copié de la prod, fonctions réelles, Resend et Tur
 | Suite | Résultat |
 |---|---|
 | `api-tests.mjs` — 4 formulaires, validation, Turnstile, quota, doublons, notifications, sécurité | **83 / 83 OK** |
-| `fiabilite-tests.mjs` — pannes, reprise, concurrence, fencing, idempotence, authentification, retour arrière | **46 / 46 OK** |
+| `fiabilite-tests.mjs` — pannes, reprise, concurrence, fencing, idempotence (notifications et alertes), authentification, retour arrière | **48 / 48 OK** |
 | `test:preview-guard` (6 cas), test unitaire `delivery-journal`, `tsc`, `typecheck:server`, `test:catalog`, `deno check` des fonctions | OK |
 | Navigateur (site local relié à la pile isolée, avant audit) | OK : message réseau, message « indisponible », envoi « J. Dupont », pages estimation et off-market en mobile |
 
@@ -140,6 +140,8 @@ Pile locale Docker (schéma copié de la prod, fonctions réelles, Resend et Tur
 | F22 | **Retour arrière avec notifications ouvertes** (pending, failed, sending) | Étape 2 refusée ; pendant la vidange, les demandes suivies partent une fois, les nouvelles passent en mode compatibilité sans suivi recréé ; étape 2 acceptée une fois vide |
 | F23 | **Mode compatibilité puis réapplication** (3 demandes reçues entre-temps) | Envoyées une fois chacune ; un balayage égaré n'envoie rien ; après réapplication, aucune n'est reprise, la nouvelle demande est suivie |
 | F24 | **Retour arrière forcé** | Notifications restantes `dead` (`rollback_abandoned`) et signalées ; réapplication ensuite opérationnelle |
+| F25 | **Alerte acceptée par Resend, réponse perdue** | Non marquée, reprise avec la même clé → rejouée par Resend, 1 seule alerte réelle |
+| F26 | **Alerte reprise après expiration de la clé** (24 h simulées) | 2 alertes : même limite que § 1.3 (doublon, jamais perte). En pratique, la reprise suit l'échec de 5 min : il faudrait que l'enregistrement de l'alerte échoue pendant 24 h. Changer `ALERT_EMAIL_TO` pendant qu'une alerte est en reprise provoque un 409 jusqu'à expiration de la clé (alerte retardée, pas perdue). |
 
 ## 4. Resend : contrôles en lecture seule
 
@@ -147,14 +149,15 @@ Domaine d'envoi : `send.hamacpatrimoine.com` (expéditeurs `notifications@` et `
 
 - DKIM Resend publié (`resend._domainkey.send.hamacpatrimoine.com`) : OK.
 - DMARC `hamacpatrimoine.com` : `p=none`, alignement relâché : le DKIM suffit à passer DMARC.
-- **À vérifier** : aucun enregistrement SPF ni MX trouvé sur `send.send.hamacpatrimoine.com`, l'adresse de retour habituelle de Resend. S'ils sont en attente dans Resend, les retours en erreur (bounces) ne sont pas suivis.
+- Adresse de retour : `send.send.hamacpatrimoine.com` (nom par défaut de Resend) n'existe pas, mais une adresse de retour personnalisée existe : `bounce.send.hamacpatrimoine.com` → CNAME `send.forge.rmta.net` (MX `feedback.forge.rmta.net`, SPF). Vérification du 8 décembre 2026 (DNS public). Reste à confirmer dans Resend > Domains que c'est bien la configuration attendue.
+- Historique en production (lecture seule) : 0 ligne dans `delivery_failures` sur 30 jours, pour 53 demandes.
 
 À consulter dans le tableau de bord Resend (rien à modifier) : **Domains** (statut « Verified », DKIM/SPF/MX au vert) ; **Emails** sur 30 jours (`delivered` / `bounced` / `complained`) ; **API Keys** (clé en accès « Sending » sur ce seul domaine). Une clé en accès complet serait nécessaire pour le faire par l'API : non demandée.
 
 ### Supervision indépendante de Resend
 
 - **En place** : le signalement SQL dans `delivery_failures` ne dépend ni de `notify-lead` ni de Resend, et remonte dans le tableau de bord existant (`dashboard_delivery_read`). `notification_health()` donne l'état en une requête.
-- **Proposé, non mis en place** (nouveau service, donc décision) : un « battement de cœur » vers un service de surveillance gratuit (type Healthchecks.io, offre gratuite), envoyé par pg_cron uniquement si `notification_health()` ne montre aucun échec ; en cas d'arrêt du battement, le service prévient par un autre canal (SMS, autre messagerie). Coût nul, environ 15 lignes SQL, mais un compte externe à créer.
+- **Prêt, non activé** : `supabase/fiabilisation/supervision-healthchecks.sql`. Toutes les 10 min, pg_cron envoie un ping à Healthchecks.io (offre gratuite) : URL normale si tout va bien, `/fail` si une notification attend depuis plus de 30 min ou si une alerte agence n'a pas pu partir. Healthchecks.io prévient Tristan par ses propres canaux en cas de `/fail` ou d'absence de ping (base, pg_cron, pg_net ou Resend en panne). Testé en isolé (non configuré, ok, fail). Activation : un compte gratuit et une URL de ping dans Vault (`checklist-mise-en-production.md`, B4).
 
 ## 5. Procédure d'envoi réel de test (uniquement vers Tristan)
 
@@ -188,8 +191,8 @@ Prérequis : PR relue et fusionnée, accès Supabase CLI au projet `lxkhozdshbpd
    -- quelques secondes plus tard, avec l'identifiant obtenu :
    select status_code from net._http_response where id = <request_id>;
    ```
-   **200 attendu. Toute autre réponse : arrêter, ne pas déployer.**
-3. **Secret d'alerte** (recommandé, destinataire à décider) : `supabase secrets set ALERT_EMAIL_TO=<adresse>`. Sans lui, l'échec reste visible dans `delivery_failures`, sans e-mail. **`LEAD_NOTIFY_TO` n'est pas modifié.**
+   **200 attendu. Toute autre réponse : arrêter, ne pas déployer.** Fait le 8 décembre 2026 : 200, réponse vide.
+3. **Secret d'alerte** : aucune action. `ALERT_EMAIL_TO` existe déjà en production et vaut tristan@otomateagency.com (empreinte vérifiée le 8 décembre 2026 ; il sert déjà aux alertes du catalogue). **`LEAD_NOTIFY_TO` n'est pas modifié.**
 4. **D'abord** `supabase functions deploy notify-lead`. Tant que la migration n'est pas appliquée, l'ancien trigger l'appelle avec `{table, record}` : mode compatibilité, envoi direct (F23).
 5. **Ensuite** appliquer `supabase/migrations/20261209090000_lead_notifications.sql`.
    **Ne jamais inverser 4 et 5** : un balayage reçu par l'ancienne fonction serait lu comme une demande vide (e-mail vide à l'agence).
@@ -225,7 +228,8 @@ Réapplication ultérieure : la migration repart de « maintenant » (`started_a
 | Ordre de déploiement ou de retour arrière inversé | Moyen | E-mail vide à l'agence. Ordre explicite aux § 6 et 7, rappelé en tête des scripts. |
 | Doublon après 24 h | Faible | § 1.3 : seulement après un envoi ambigu suivi d'une panne de près de 20 h de notre côté. Doublon préféré à une perte. |
 | Resend totalement hors service | Moyen | L'alerte échoue aussi, mais elle est retentée environ 2 jours et le signalement SQL reste visible au tableau de bord. Supervision externe proposée (§ 4). |
-| Préversions Vercel | Faible | Garde ajoutée côté site ; défenses serveur à confirmer (Turnstile, `localhost`), § 1. |
+| Préversions Vercel | Faible | Protégées par connexion Vercel, garde côté site testée, liste Turnstile serveur sans `vercel.app`. |
+| `localhost` accepté par le widget Turnstile et par `submit-form` | Faible | Constaté le 8 décembre 2026 (pré-existant) : un poste de développement relié à la production peut créer de vraies demandes. Correctif simple après la mise en production (checklist, E). |
 | Une notification signalée puis finalement envoyée reste comptée dans `delivery_failures` | Faible | Trace de l'incident, voulu. |
 | Limite de débit Resend lors d'un gros rattrapage | Faible | Balayage séquentiel ; 429 réessayé. |
 | `delivery-journal` peut produire (`prospect_confirm`, `unconfigured`), refusé par la contrainte CHECK | Faible | Pré-existant, hors périmètre. |

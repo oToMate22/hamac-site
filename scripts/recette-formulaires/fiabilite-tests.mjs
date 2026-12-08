@@ -448,6 +448,36 @@ sql("select cron.alter_job(jobid, active := false) from cron.job where jobname='
   edge()
 }
 
+// ── F25. Alerte acceptée par Resend mais réponse perdue → rejouée, une seule alerte ──
+async function alertScenario(tag, demandTag, env, waitMs) {
+  edge({ RECETTE_NOTIFY_TO: M("agency500"), RECETTE_ALERT_TO: M(tag), ...env })
+  const r = await submit("contact", contact(demandTag))
+  await sleep(3000)
+  sql(`update public.lead_notifications set attempts = max_attempts - 1 where row_id='${r.body.id}' and kind='agency'`)
+  dueNow(r.body.id); sweep(); await sleep(3000)
+  const afterLost = notifs(r.body.id).agency
+  await sleep(waitMs)
+  sql(`update public.lead_notifications set alert_next_at = now() where row_id='${r.body.id}' and kind='agency'`)
+  sweep(); await sleep(3000)
+  const n = notifs(r.body.id).agency
+  const sent = outboxTo(M(tag)).length
+  const replays = replaysTo(M(tag)).length
+  edge()
+  return { afterLost, n, sent, replays }
+}
+{
+  const x = await alertScenario("alerte-lostresponse", "f25", {}, 0)
+  check("f25.alerte_idempotente", "alerte acceptée mais réponse perdue : non marquée, reprise avec la même clé → Resend rejoue, 1 seule alerte réelle, marquée envoyée",
+    x.afterLost.status === "dead" && !x.afterLost.alerted && x.n.alerted && x.sent === 1 && x.replays === 1, x)
+}
+
+// ── F26. Même cas, reprise APRÈS expiration de la clé (24 h simulées) → doublon documenté ──
+{
+  const x = await alertScenario("alerte-lostresponse-ttl", "f26", { RECETTE_IDEM_TTL_MS: "3000" }, 4000)
+  check("f26.alerte_expiration", "comportement documenté : reprise de l'alerte après expiration de la clé → 2 alertes (doublon, jamais perte)",
+    x.n.alerted && x.sent === 2 && x.replays === 0, x)
+}
+
 // ── F22. Retour arrière, étape 1 : notifications ouvertes vidangées, aucune orpheline ──
 {
   setEndpoint(DEAD_EP)
